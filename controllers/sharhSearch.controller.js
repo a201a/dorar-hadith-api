@@ -7,28 +7,41 @@ const sendSuccess = require('../utils/sendSuccess');
 const cache = require('../utils/cache');
 
 const getSharhById = async (sharhId) => {
-  const url = `https://www.dorar.net/hadith/sharh/${sharhId}`;
+  if (!sharhId) {
+    throw new Error('لم يُعثر على معرّف شرح للحديث في نتائج الدرر السنية');
+  }
 
-  const data = await nodeFetch(url);
-  if (data.status === 404) throw new Error('Sharh not found');
+  const url = `https://www.dorar.net/hadith/sharh/${encodeURIComponent(sharhId)}`;
+  const response = await nodeFetch(url);
 
-  const html = decode(await data.text());
+  if (response.status === 404) throw new Error('Sharh not found');
+  if (!response.ok) {
+    throw new Error(`تعذر جلب صفحة الشرح من الدرر السنية (HTTP ${response.status})`);
+  }
+
+  const html = decode(await response.text());
   const doc = parseHTML(html).document;
 
-  const hadith = doc
-    .querySelector('article')
-    .textContent.replace(/-\s*/g, '')
-    .trim();
+  const article = doc.querySelector('article');
+  if (!article) {
+    throw new Error('لم يُعثر على نص الحديث في صفحة الشرح؛ قد تكون بنية موقع الدرر السنية قد تغيّرت');
+  }
 
-  const [rawi, mohdith, book, numberOrPage, grade, takhrij] = [
-    ...doc.querySelectorAll('.primary-text-color'),
-  ].map((el) => el.textContent.trim());
+  const hadith = article.textContent.replace(/-\\s*/g, '').trim();
+  const primaryTexts = [...doc.querySelectorAll('.primary-text-color')].map((el) =>
+    el.textContent.trim(),
+  );
+  const [rawi, mohdith, book, numberOrPage, grade, takhrij] = primaryTexts;
 
-  const sharh = doc
-    .querySelector('.text-justify')
-    .nextElementSibling.textContent.trim();
+  const sharhHeading = doc.querySelector('.text-justify');
+  const sharhElement = sharhHeading?.nextElementSibling;
+  const sharh = sharhElement?.textContent?.trim();
 
-  const result = {
+  if (!sharh) {
+    throw new Error('عُثر على الحديث، لكن لم يُعثر على نص شرحه في صفحة الدرر السنية');
+  }
+
+  return {
     hadith,
     rawi,
     mohdith,
@@ -44,103 +57,102 @@ const getSharhById = async (sharhId) => {
       sharh,
     },
   };
-
-  return result;
 };
 
 class SharhSearchController {
-  getOneSharhByIdUsingSiteDorar = catchAsync(
-    async (req, res, next) => {
-      const sharhId = req.params.id;
-      if (!sharhId) return next(new Error('Id of sharh is required'));
+  getOneSharhByIdUsingSiteDorar = catchAsync(async (req, res, next) => {
+    const sharhId = req.params.id;
+    if (!sharhId) return next(new Error('Id of sharh is required'));
 
-      const url = `https://www.dorar.net/hadith/sharh/${sharhId}`;
+    const url = `https://www.dorar.net/hadith/sharh/${encodeURIComponent(sharhId)}`;
 
-      if (cache.has(url)) {
-        const result = cache.get(url);
-        return sendSuccess(res, 200, result, {
-          isCached: true,
-        });
-      }
+    if (cache.has(url)) {
+      return sendSuccess(res, 200, cache.get(url), { isCached: true });
+    }
 
-      const result = await getSharhById(sharhId);
+    const result = await getSharhById(sharhId);
+    cache.set(url, result);
+    return sendSuccess(res, 200, result, { isCached: false });
+  });
 
-      cache.set(url, result);
-      sendSuccess(res, 200, result, {
-        isCached: false,
-      });
-    },
-  );
+  getOneSharhByTextUsingSiteDorar = catchAsync(async (req, res, next) => {
+    const text = req.params.text;
+    if (!text) return next(new Error('Text of sharh is required'));
 
-  getOneSharhByTextUsingSiteDorar = catchAsync(
-    async (req, res, next) => {
-      const text = req.params.text;
-      if (!text) return next(new Error('Text of sharh is required'));
+    const searchUrl = new URL('https://www.dorar.net/hadith/search');
+    searchUrl.searchParams.set('q', text);
+    if (req.tab === 'specialist') searchUrl.searchParams.set('all', '');
 
-      const url = `https://www.dorar.net/hadith/search?q=${text}${
-        req.tab === 'specialist' ? '&all' : ''
-      }`;
+    const url = searchUrl.toString();
 
-      if (cache.has(url)) {
-        const result = cache.get(url);
-        return sendSuccess(res, 200, result, {
-          specialist: req.isForSpecialist,
-          isCached: true,
-        });
-      }
-
-      const data = await nodeFetch(url);
-      const html = decode(await data.text());
-      const doc = parseHTML(html).document.querySelector(
-        `#${req.tab}`,
-      );
-
-      const sharhId = doc
-        .querySelector('a[xplain]')
-        ?.getAttribute('xplain');
-
-      const result = await getSharhById(sharhId);
-
-      cache.set(url, result);
-
-      sendSuccess(res, 200, result, {
+    if (cache.has(url)) {
+      return sendSuccess(res, 200, cache.get(url), {
         specialist: req.isForSpecialist,
-        isCached: false,
+        isCached: true,
       });
-    },
-  );
+    }
+
+    const response = await nodeFetch(url);
+    if (!response.ok) {
+      return next(
+        new Error(`تعذر البحث عن الحديث في الدرر السنية (HTTP ${response.status})`),
+      );
+    }
+
+    const html = decode(await response.text());
+    const document = parseHTML(html).document;
+    const resultsTab = document.querySelector(`#${req.tab}`);
+    const resultLink =
+      resultsTab?.querySelector('a[xplain]') ||
+      document.querySelector('a[xplain]');
+    const sharhId = resultLink?.getAttribute('xplain');
+
+    if (!sharhId) {
+      return next(
+        new Error(
+          'لم يعثر موقع الدرر السنية على شرح لهذا النص. قد لا توجد نتيجة مطابقة أو تغيّرت بنية صفحة البحث.',
+        ),
+      );
+    }
+
+    const result = await getSharhById(sharhId);
+    cache.set(url, result);
+
+    return sendSuccess(res, 200, result, {
+      specialist: req.isForSpecialist,
+      isCached: false,
+    });
+  });
 
   getAllSharhUsingSiteDorar = catchAsync(async (req, res, next) => {
     const query = req._parsedUrl.query?.replace('value=', 'q=') || '';
     const url = `https://www.dorar.net/hadith/search?${query}${
       req.tab === 'specialist' ? '&all' : ''
     }`;
-    console.log(url);
 
     if (cache.has(url)) {
-      const result = cache.get(url);
-      return sendSuccess(res, 200, result, {
+      return sendSuccess(res, 200, cache.get(url), {
         ...cache.get(`metadata:${url}`),
         isCached: true,
       });
     }
 
-    const data = await nodeFetch(url);
-    const html = decode(await data.text());
+    const response = await nodeFetch(url);
+    if (!response.ok) {
+      return next(
+        new Error(`تعذر البحث عن الشروح في الدرر السنية (HTTP ${response.status})`),
+      );
+    }
+
+    const html = decode(await response.text());
     const doc = parseHTML(html).document;
+    const resultItems = doc.querySelectorAll(`#${req.tab} .border-bottom`);
 
-    const result = await Promise.all(
-      Array.from(doc.querySelectorAll(`#${req.tab} .border-bottom`))
-        .map((info) => {
-          const sharhId = info
-            .querySelector('a[xplain]')
-            ?.getAttribute('xplain');
-          return sharhId;
-        })
-        .filter((sharhId) => sharhId !== undefined)
-        .map((sharhId) => getSharhById(sharhId)),
-    );
+    const sharhIds = Array.from(resultItems)
+      .map((info) => info.querySelector('a[xplain]')?.getAttribute('xplain'))
+      .filter(Boolean);
 
+    const result = await Promise.all(sharhIds.map((id) => getSharhById(id)));
     cache.set(url, result);
 
     const metadata = {
@@ -152,7 +164,7 @@ class SharhSearchController {
 
     cache.set(`metadata:${url}`, metadata);
 
-    sendSuccess(res, 200, result, {
+    return sendSuccess(res, 200, result, {
       ...metadata,
       isCached: false,
     });
